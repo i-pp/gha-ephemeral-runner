@@ -65,8 +65,9 @@ def validate(s, now, profile):
         raise Rejected("unverified workflow snapshot")
     names, ids = set(), set()
     for j in s.jobs:
-        if not (type(j) is Job and j.name in JOB_NAMES and j.name not in names
-                and positive_id(j.job_id) and j.job_id not in ids and j.run_id == s.run_id
+        if not (type(j) is Job and type(j.name) is str and j.name in JOB_NAMES and j.name not in names
+                and positive_id(j.job_id) and j.job_id not in ids
+                and positive_id(j.run_id) and j.run_id == s.run_id
                 and j.state in ("queued", "in_progress", "completed")
                 and j.labels == (profile.runner_label,)
                 and (j.runner_id is None or positive_id(j.runner_id))
@@ -123,6 +124,15 @@ class Admission:
 
     def accept(self, s, now):
         return self.accept_batch((s,), now)
+
+    def reserved_run_ids(self):
+        rows = self.db.execute(
+            "SELECT DISTINCT run FROM jobs WHERE state='reserved' ORDER BY run LIMIT ?",
+            (CAPACITY + 1,),
+        ).fetchall()
+        if len(rows) > CAPACITY:
+            raise Rejected("too many runs with reservations")
+        return {run for run, in rows}
 
     def accept_batch(self, snapshots, now):
         """Atomically reserve capacity using complete, freshly projected runs."""
