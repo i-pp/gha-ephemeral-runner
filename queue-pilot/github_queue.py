@@ -59,13 +59,14 @@ def matches(run, profile, not_before, now):
             and not_before <= timestamp(run.get("created_at")) <= now)
 
 
-def snapshot(get, run_id, *, profile, not_before, clock):
+def snapshot(get, run_id, *, profile, not_before, clock, terminal_only=False):
     check(positive_id(run_id) and type(not_before) is int, "exact run required")
     base = repo_path(profile)
     seen = int(clock())
     data = get(f"{base}/actions/runs/{run_id}")
+    statuses = ("completed",) if terminal_only else (*STATES, "completed")
     check(type(data) is dict and data.get("id") == run_id and matches(data, profile, not_before, seen)
-          and data.get("status") in (*STATES, "completed"), "run changed or not in pilot")
+          and data.get("status") in statuses, "run changed or not in pilot")
     jobs = complete_page(get(f"{base}/actions/runs/{run_id}/attempts/1/jobs?per_page=100"), "jobs")
     def job(row):
         check(type(row.get("labels")) is list and "runner_id" in row
