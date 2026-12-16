@@ -33,6 +33,7 @@ class Snapshot:
     event: str
     jobs: tuple
     complete: bool
+    terminal: bool = False
 
 
 @dataclass(frozen=True)
@@ -61,7 +62,8 @@ def validate(s, now, profile):
             and positive_id(s.run_id) and type(s.attempt) is int and s.attempt == 1
             and type(s.workflow_id) is int and s.workflow_id == profile.workflow_id
             and (s.branch, s.head, s.event) == (profile.branch, profile.head_sha, "workflow_dispatch")
-            and s.complete is True and type(s.jobs) is tuple and len(s.jobs) == 4):
+            and s.complete is True and type(s.terminal) is bool
+            and type(s.jobs) is tuple and len(s.jobs) == 4):
         raise Rejected("unverified workflow snapshot")
     names, ids = set(), set()
     for j in s.jobs:
@@ -69,6 +71,7 @@ def validate(s, now, profile):
                 and positive_id(j.job_id) and j.job_id not in ids
                 and positive_id(j.run_id) and j.run_id == s.run_id
                 and j.state in ("queued", "in_progress", "completed")
+                and (not s.terminal or j.state == "completed")
                 and j.labels == (profile.runner_label,)
                 and (j.runner_id is None or positive_id(j.runner_id))
                 and not (j.state == "queued" and j.runner_id is not None)):
@@ -93,14 +96,19 @@ class Admission:
                 ticket TEXT NOT NULL UNIQUE,
                 state TEXT NOT NULL CHECK(state IN ('reserved','claimed','uncertain','closed','cancelled')),
                 PRIMARY KEY (run,attempt,job));
+              CREATE TABLE IF NOT EXISTS terminal_runs(
+                run INTEGER NOT NULL, attempt INTEGER NOT NULL,
+                PRIMARY KEY (run,attempt));
               CREATE TABLE IF NOT EXISTS profile_binding(
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1), identity TEXT NOT NULL);
             """)
             with self.txn():
                 stored = self.db.execute("SELECT identity FROM profile_binding WHERE singleton=1").fetchone()
                 if stored is None:
-                    if self.db.execute("SELECT 1 FROM jobs LIMIT 1").fetchone() is not None:
-                        raise Rejected("unbound database with existing reservations")
+                    if self.db.execute(
+                            "SELECT 1 FROM jobs UNION ALL SELECT 1 FROM terminal_runs LIMIT 1"
+                    ).fetchone() is not None:
+                        raise Rejected("unbound database with existing admission state")
                     self.db.execute("INSERT INTO profile_binding VALUES(1, ?)", (profile.db_identity,))
                 elif stored != (profile.db_identity,):
                     raise Rejected("database belongs to a different profile")
@@ -137,17 +145,23 @@ class Admission:
     def accept_batch(self, snapshots, now):
         """Atomically reserve capacity using complete, freshly projected runs."""
         runs = {}
+        terminal = set()
         for s in snapshots:
             jobs = validate(s, now, self.profile)
             identity = (s.run_id, s.attempt)
             if identity in runs:
                 raise Rejected("duplicate run snapshot")
             runs[identity] = jobs
+            if s.terminal:
+                terminal.add(identity)
         if not runs:
             return []
 
         with self.txn():
+            self.db.executemany("INSERT OR IGNORE INTO terminal_runs VALUES (?,?)", sorted(terminal))
             for (run, attempt), jobs in runs.items():
+                if (run, attempt) not in terminal and self._terminal(run, attempt):
+                    continue
                 for j in jobs.values():
                     if j.state != "queued":
                         self.db.execute("UPDATE jobs SET state='cancelled' "
@@ -156,6 +170,8 @@ class Admission:
             held = self.db.execute("SELECT count(*) FROM jobs WHERE state IN (?,?,?)", ACTIVE).fetchone()[0]
             offers = []
             for (run, attempt), jobs in sorted(runs.items()):
+                if self._terminal(run, attempt):
+                    continue
                 for j in sorted(jobs.values(), key=lambda row: row.job_id):
                     if held >= CAPACITY:
                         break
@@ -169,6 +185,10 @@ class Admission:
                     (run, attempt)) if jobs.get(job) and jobs[job].state == "queued")
             return offers
 
+    def _terminal(self, run, attempt):
+        return self.db.execute("SELECT 1 FROM terminal_runs WHERE run=? AND attempt=?",
+                               (run, attempt)).fetchone() is not None
+
     def claim(self, offer, s, now):
         jobs = validate(s, now, self.profile)
         if (type(offer) is not Offer or offer.vcpu != 8 or
@@ -176,6 +196,8 @@ class Admission:
                 offer.job_id not in jobs or jobs[offer.job_id].state != "queued"):
             return False
         with self.txn():
+            if self._terminal(offer.run_id, offer.attempt):
+                return False
             return self.db.execute("UPDATE jobs SET state='claimed' WHERE run=? AND attempt=? "
                                    "AND job=? AND ticket=? AND state='reserved'",
                                    (offer.run_id, offer.attempt, offer.job_id, offer.ticket)).rowcount == 1
