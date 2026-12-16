@@ -55,3 +55,35 @@ class Queue(unittest.TestCase):
                     replace(s, head="a"*40),replace(s, event="pull_request"),replace(s, fetched_at=NOW-16)):
             with self.assertRaises(Rejected):
                 self.db.accept(bad, NOW)
+
+
+    def test_rejects_unbound_database_with_terminal_observation(self):
+        queued = snap()
+        terminal = replace(queued, terminal=True,
+                           jobs=tuple(replace(job, state="completed") for job in queued.jobs))
+        self.assertEqual(self.db.accept(terminal, NOW), [])
+        self.db.db.execute("DELETE FROM profile_binding")
+        with self.assertRaisesRegex(Rejected, "unbound database"):
+            Admission(self.path, PROFILE)
+        self.assertEqual(self.db.db.execute("SELECT * FROM terminal_runs").fetchall(), [(1, 1)])
+        self.assertEqual(self.db.db.execute("SELECT * FROM profile_binding").fetchall(), [])
+
+    def test_adds_terminal_table_to_bound_legacy_database_without_losing_reservations(self):
+        queued = snap()
+        reserved = self.db.accept(queued, NOW)
+        self.db.db.execute("DROP TABLE terminal_runs")
+        self.db.db.close()
+        other = Admission(self.path, PROFILE)
+        self.addCleanup(other.db.close)
+        self.assertEqual(other.accept(queued, NOW), reserved)
+        self.assertEqual(other.db.execute("SELECT * FROM terminal_runs").fetchall(), [])
+
+    def test_only_consistent_explicit_terminal_observation_creates_fence(self):
+        queued = snap()
+        completed = replace(queued,
+                            jobs=tuple(replace(job, state="completed") for job in queued.jobs))
+        self.assertEqual(self.db.accept(completed, NOW), [])
+        for invalid in (replace(queued, terminal=True), replace(completed, terminal=1)):
+            with self.assertRaises(Rejected):
+                self.db.accept(invalid, NOW)
+        self.assertEqual(len(self.db.accept(queued, NOW)), 4)

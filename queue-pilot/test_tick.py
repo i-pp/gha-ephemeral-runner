@@ -1,3 +1,4 @@
+from copy import deepcopy
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -21,7 +22,8 @@ class Tick(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.admission = Admission(Path(directory.name) / "state.db", PROFILE)
+        self.path = Path(directory.name) / "state.db"
+        self.admission = Admission(self.path, PROFILE)
         self.addCleanup(self.admission.db.close)
         self.repo = {"id": PROFILE.repository_id, "full_name": PROFILE.full_name, "private": True}
         self.runs = {
@@ -112,6 +114,60 @@ class Tick(unittest.TestCase):
         self.assertEqual(second[:3], first[1:])
         self.assertEqual(second[3].job_id, 41)
         self.assertNotIn(first[0], second)
+
+    def test_terminal_observation_blocks_late_poll_and_survives_reopen(self):
+        successor = Admission(self.path, PROFILE)
+        self.addCleanup(successor.db.close)
+        self.assertEqual(successor.db.execute("PRAGMA journal_mode").fetchone(), ("wal",))
+        next_runs = []
+        old_clock = NOW
+
+        def newer_get(path):
+            result = self.get(path)
+            if path.startswith(RUNS + "?"):
+                return {"total_count": 1, "workflow_runs": [self.runs[3]]}
+            return result
+
+        def delayed_get(path):
+            nonlocal old_clock
+            result = deepcopy(self.get(path))
+            if path.startswith(RUNS + "?"):
+                return {"total_count": 1, "workflow_runs": [self.runs[3]]}
+            if path == JOBS_A:
+                self.complete_a()
+                next_runs.append(poll_tick(successor, newer_get, not_before=NOW - 86400,
+                                            clock=lambda: NOW + 1))
+                old_clock = NOW + 1
+            return result
+
+        self.assertEqual(poll_tick(self.admission, delayed_get, not_before=NOW - 86400,
+                                   clock=lambda: old_clock), ())
+        self.assertEqual(next_runs, [()])
+        self.assertEqual(self.a_states(), {})
+        successor.db.close()
+        self.admission.db.close()
+        self.admission = Admission(self.path, PROFILE)
+        self.addCleanup(self.admission.db.close)
+        # Deliberately replay a still-fresh, exact old view with no new terminal read.
+        self.runs[3]["status"] = "in_progress"
+        for row in self.jobs[3]:
+            row.update(status="queued", runner_id=0)
+        self.clock_value = NOW + 1
+        self.assertEqual([offer.job_id for offer in self.poll()], [41, 42, 43, 44])
+        self.assertEqual(self.a_states(), {})
+
+    def test_unverified_terminal_evidence_does_not_write_fence(self):
+        self.poll()
+        self.complete_a()
+
+        def truncated_get(path):
+            if path == JOBS_A:
+                return {"total_count": 4, "jobs": self.jobs[3][:-1]}
+            return self.get(path)
+
+        self.assertEqual(self.poll(truncated_get), ())
+        self.assertEqual(self.admission.db.execute("SELECT * FROM terminal_runs").fetchall(), [])
+        self.assertEqual(self.a_states(), dict.fromkeys(range(31, 35), "reserved"))
 
     def test_terminal_run_missing_from_discovery_releases_capacity_for_next_run(self):
         def request(method, path, key, payload, cap, timeout):
@@ -219,6 +275,7 @@ class Tick(unittest.TestCase):
 
         with self.assertRaises(sqlite3.IntegrityError):
             self.poll()
+        self.assertEqual(self.admission.db.execute("SELECT * FROM terminal_runs").fetchall(), [])
         self.assertEqual(self.admission.db.execute(
             "SELECT ticket, state FROM jobs ORDER BY job").fetchall(),
             [(offer.ticket, "reserved") for offer in first])

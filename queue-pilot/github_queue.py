@@ -78,10 +78,11 @@ def snapshot(get, run_id, *, profile, not_before, clock, terminal_only=False):
                    tuple(row["labels"]), rid)
     out = Snapshot(seen, profile.repository_id, True, run_id, 1, profile.workflow_id,
                    profile.branch, profile.head_sha,
-                   "workflow_dispatch", tuple(job(row) for row in jobs), True)
-    validate(out, int(clock()), profile)
-    if data["status"] == "completed":
+                   "workflow_dispatch", tuple(job(row) for row in jobs), True,
+                   terminal=data["status"] == "completed")
+    if out.terminal:
         check(all(j.state == "completed" for j in out.jobs), "terminal run and jobs are out of sync")
+    validate(out, int(clock()), profile)
     return out
 
 
